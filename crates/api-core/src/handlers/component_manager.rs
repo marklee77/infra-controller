@@ -18,14 +18,11 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use ::rpc::common::SystemPowerControl;
 use ::rpc::forge::{self as rpc};
 use carbide_rack::firmware_object::rms_access_token_or_noauth;
-use carbide_secrets::credentials::{
-    BmcCredentialType, CredentialKey, CredentialReader, Credentials,
-};
+use carbide_secrets::credentials::Credentials;
 use carbide_utils::none_if_empty::NoneIfEmpty;
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::power_shelf::PowerShelfId;
@@ -37,13 +34,15 @@ use component_manager::compute_tray_manager::{
     Backend as ComputeTrayBackend, ComputeTrayEndpoint, ComputeTrayManager, ComputeTrayVendor,
 };
 use component_manager::core_compute_manager::CoreComputeTrayManager;
+use component_manager::credentials::resolve_credentials as resolve_component_credentials;
 use component_manager::error::ComponentManagerError;
 use component_manager::nv_switch_manager::{NvSwitchManager, SwitchEndpoint};
 use component_manager::power_shelf_manager::{
     PowerShelfEndpoint, PowerShelfManager, PowerShelfVendor,
 };
+use component_manager::switch_endpoint::resolve_pre_ingestion_switch_endpoints;
 use component_manager::types::{ComponentCredentials, FirmwareUpdateOptions};
-use db::{self, DbSessionGuard, WithTransaction};
+use db::{self, WithTransaction};
 use futures_util::FutureExt;
 use mac_address::MacAddress;
 use model::component_manager::{
@@ -73,11 +72,6 @@ pub(crate) mod power_details;
 const MACHINE_POWER_OVERRIDE_SOURCE: &str = "component_power_control";
 const MACHINE_POWER_OVERRIDE_MESSAGE: &str = "Compute-Tray component power control in progress";
 const UNTRACKED_SWITCH_FIRMWARE_ERROR: &str = "no firmware job tracked for this switch";
-
-// Cap each expected-inventory statement at five seconds, preserving a shorter
-// operator limit. This PostgreSQL cap applies after snapshot setup; it does not
-// bound connection acquisition, setup or the total helper duration.
-const EXPECTED_CREDENTIAL_STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The core compute-tray backend standalone hosts use. It authenticates with
 /// explicit per-endpoint credentials, which the proxied pool rejects by
@@ -124,23 +118,14 @@ async fn resolve_credentials(
     bmc_mac: MacAddress,
     overrides: Option<&ComponentCredentials>,
 ) -> Result<Credentials, ComponentManagerError> {
-    let credentials = overrides.and_then(|overrides| match component {
-        RackComponent::SwitchNvos => overrides.nvos.as_ref(),
-        RackComponent::ComputeBmc | RackComponent::SwitchBmc | RackComponent::PowerShelfPmc => {
-            overrides.bmc.as_ref()
-        }
-    });
-    match credentials {
-        Some(credentials) => {
-            tracing::info!(
-                rack_component = ?component,
-                management_mac_address = %bmc_mac,
-                "using client credential override for direct dispatch"
-            );
-            Ok(credentials.clone())
-        }
-        None => fetch_credentials(api, component, bmc_mac).await,
-    }
+    resolve_component_credentials(
+        api.pg_pool(),
+        api.credential_manager.as_ref(),
+        component,
+        bmc_mac,
+        overrides,
+    )
+    .await
 }
 
 fn require_component_manager(api: &Api) -> Result<&ComponentManager, Status> {
@@ -834,6 +819,7 @@ fn untracked_switch_firmware_status(switch_id: SwitchId) -> rpc::FirmwareUpdateS
 async fn switch_firmware_statuses(
     api: &Api,
     switch_ids: &[SwitchId],
+    credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
     let switches = db::switch::find_by(
         api.pg_pool(),
@@ -873,6 +859,11 @@ async fn switch_firmware_statuses(
     let mut persisted_fallbacks = HashMap::new();
 
     for switch_id in switch_ids {
+        if credentials.is_some() {
+            backend_switch_ids.push(*switch_id);
+            continue;
+        }
+
         let Some(switch) = switch_by_id.get(switch_id) else {
             backend_switch_ids.push(*switch_id);
             continue;
@@ -909,7 +900,7 @@ async fn switch_firmware_statuses(
     }
 
     let cm = require_component_manager(api)?;
-    let endpoints = resolve_switch_endpoints(api, &backend_switch_ids, None).await?;
+    let endpoints = resolve_switch_endpoints(api, &backend_switch_ids, credentials).await?;
 
     for unresolved in &endpoints.unresolved {
         // Endpoint resolution did not produce a newer backend observation, so
@@ -1848,113 +1839,12 @@ struct SwitchEndpoints {
     unresolved: Vec<UnresolvedDevice<SwitchId>>,
 }
 
-// Direct dispatch and passive component reads may fall back to expected
-// inventory. State-controller writers still require credentials in Vault from
-// ingestion/rotation; a successful passive read does not admit an update.
 async fn fetch_credentials(
     api: &Api,
     component: RackComponent,
     bmc_mac: MacAddress,
 ) -> Result<Credentials, ComponentManagerError> {
-    match fetch_vault_credentials(component, api.credential_manager.as_ref(), bmc_mac).await? {
-        Some(credentials) => Ok(credentials),
-        None => {
-            let credentials = fetch_expected_credentials(component, api.pg_pool(), bmc_mac).await?;
-            tracing::info!(
-                rack_component = ?component,
-                management_mac_address = %bmc_mac,
-                "using expected inventory credentials because Vault credentials are absent"
-            );
-            Ok(credentials)
-        }
-    }
-}
-
-async fn fetch_vault_credentials(
-    component: RackComponent,
-    credential_manager: &dyn CredentialReader,
-    bmc_mac: MacAddress,
-) -> Result<Option<Credentials>, ComponentManagerError> {
-    let key = match component {
-        RackComponent::SwitchNvos => CredentialKey::SwitchNvosAdmin {
-            bmc_mac_address: bmc_mac,
-        },
-        RackComponent::ComputeBmc | RackComponent::SwitchBmc | RackComponent::PowerShelfPmc => {
-            CredentialKey::BmcCredentials {
-                credential_type: BmcCredentialType::BmcRoot {
-                    bmc_mac_address: bmc_mac,
-                },
-            }
-        }
-    };
-    credential_manager.get_credentials(&key).await.map_err(|e| {
-        ComponentManagerError::Internal(format!("failed to fetch credentials for {key:?}: {e}"))
-    })
-}
-
-/// `fetch_expected_credentials` shares the statement cap across passive and
-/// direct-dispatch callers. Passive readers wrap credential resolution in their
-/// own deadlines, including acquisition and setup. Legacy direct-dispatch callers
-/// rely on the pool's configured acquisition timeout for that wait; this helper
-/// adds no overall deadline.
-///
-/// Dropping the future discards its connection and releases local pool capacity.
-/// The abandoned PostgreSQL session can outlive that release: the statement cap
-/// and eventual server/socket cleanup are separate from local cancellation.
-async fn fetch_expected_credentials(
-    component: RackComponent,
-    pool: &sqlx::PgPool,
-    bmc_mac: MacAddress,
-) -> Result<Credentials, ComponentManagerError> {
-    let map_error = |e: db::DatabaseError| {
-        ComponentManagerError::Internal(format!(
-            "failed to fetch expected credentials for {component:?} at {bmc_mac}: {e}"
-        ))
-    };
-    let mut connection = DbSessionGuard::acquire(pool).await.map_err(map_error)?;
-    let mut txn = connection
-        .begin_read_only_snapshot(EXPECTED_CREDENTIAL_STATEMENT_TIMEOUT)
-        .await
-        .map_err(map_error)?;
-    let credentials = match component {
-        RackComponent::ComputeBmc => {
-            db::expected_machine::find_by_bmc_mac_address(txn.as_pgconn(), bmc_mac)
-                .await
-                .map(|row| {
-                    row.map(|row| Credentials::new(row.data.bmc_username, row.data.bmc_password))
-                })
-        }
-        RackComponent::SwitchBmc => {
-            db::expected_switch::find_by_bmc_mac_address(txn.as_pgconn(), bmc_mac)
-                .await
-                .map(|row| row.map(|row| Credentials::new(row.bmc_username, row.bmc_password)))
-        }
-        RackComponent::SwitchNvos => {
-            db::expected_switch::find_by_bmc_mac_address(txn.as_pgconn(), bmc_mac)
-                .await
-                .map(|row| {
-                    row.and_then(|row| {
-                        row.nvos_username
-                            .zip(row.nvos_password)
-                            .map(|(username, password)| Credentials::new(username, password))
-                    })
-                })
-        }
-        RackComponent::PowerShelfPmc => {
-            db::expected_power_shelf::find_by_bmc_mac_address(txn.as_pgconn(), bmc_mac)
-                .await
-                .map(|row| row.map(|row| Credentials::new(row.bmc_username, row.bmc_password)))
-        }
-    };
-    let credentials = credentials.map_err(map_error)?;
-    txn.commit().await.map_err(map_error)?;
-    connection.return_to_pool();
-    // An absent row is a successful read and must also return its healthy session.
-    credentials.ok_or_else(|| {
-        ComponentManagerError::NotFound(format!(
-            "no credentials found for {component:?} at {bmc_mac}"
-        ))
-    })
+    resolve_credentials(api, component, bmc_mac, None).await
 }
 
 async fn resolve_switch_endpoints(
@@ -2645,71 +2535,26 @@ async fn build_pre_ingestion_switch_endpoints(
     macs: &[MacAddress],
     credentials: Option<&ComponentCredentials>,
 ) -> Result<(Vec<SwitchEndpoint>, Vec<rpc::ComponentResult>), Status> {
-    let rows = db::switch::find_switch_endpoints_by_bmc_macs(api.pg_pool(), macs)
-        .await
-        .map_err(|e| Status::internal(format!("db error resolving switch endpoints: {e}")))?;
-
-    let mut by_mac: HashMap<MacAddress, _> = rows.into_iter().map(|r| (r.bmc_mac, r)).collect();
-
+    let results = resolve_pre_ingestion_switch_endpoints(
+        api.pg_pool(),
+        api.credential_manager.as_ref(),
+        macs,
+        credentials,
+    )
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?;
     let mut endpoints = Vec::new();
     let mut errors = Vec::new();
-
-    for &mac in macs {
-        let Some(row) = by_mac.remove(&mac) else {
-            errors.push(mac_result(
-                &mac,
+    for result in results {
+        match result.endpoint {
+            Ok(endpoint) => endpoints.push(endpoint),
+            Err(error) => errors.push(mac_result(
+                &result.bmc_mac,
                 rpc::ComponentManagerStatusCode::NotFound,
-                Some("switch BMC MAC not found in expected inventory".to_owned()),
-            ));
-            continue;
-        };
-
-        let (Some(nvos_mac), Some(nvos_ip)) = (row.nvos_mac, row.nvos_ip) else {
-            errors.push(mac_result(
-                &mac,
-                rpc::ComponentManagerStatusCode::NotFound,
-                Some("NVOS MAC or IP not available".to_owned()),
-            ));
-            continue;
-        };
-
-        let bmc_credentials =
-            match resolve_credentials(api, RackComponent::SwitchBmc, mac, credentials).await {
-                Ok(c) => c,
-                Err(e) => {
-                    errors.push(mac_result(
-                        &mac,
-                        rpc::ComponentManagerStatusCode::NotFound,
-                        Some(format!("BMC credentials unavailable: {e}")),
-                    ));
-                    continue;
-                }
-            };
-
-        let nvos_credentials =
-            match resolve_credentials(api, RackComponent::SwitchNvos, mac, credentials).await {
-                Ok(c) => c,
-                Err(e) => {
-                    errors.push(mac_result(
-                        &mac,
-                        rpc::ComponentManagerStatusCode::NotFound,
-                        Some(format!("NVOS credentials unavailable: {e}")),
-                    ));
-                    continue;
-                }
-            };
-
-        endpoints.push(SwitchEndpoint {
-            bmc_ip: row.bmc_ip,
-            bmc_mac: mac,
-            nvos_ip,
-            nvos_mac,
-            bmc_credentials,
-            nvos_credentials,
-            nvos_host_name: row.nvos_hostname.none_if_empty(),
-        });
+                Some(error.to_string()),
+            )),
+        }
     }
-
     Ok((endpoints, errors))
 }
 
@@ -3034,9 +2879,11 @@ async fn compute_tray_firmware_statuses(
     api: &Api,
     machines_by_id: &HashMap<HostMachineId, HostMachine>,
     machine_ids: &[HostMachineId],
+    credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
     let resolved =
-        resolve_compute_tray_endpoints_from_machines(api, machines_by_id, machine_ids, None).await;
+        resolve_compute_tray_endpoints_from_machines(api, machines_by_id, machine_ids, credentials)
+            .await;
 
     let mut statuses: Vec<_> = unresolved_firmware_statuses(&resolved.unresolved).collect();
 
@@ -3066,11 +2913,12 @@ async fn pre_ingestion_compute_tray_firmware_statuses(
     api: &Api,
     cm: &ComponentManager,
     macs: &[MacAddress],
+    credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
     let mut statuses = Vec::new();
     let mut endpoints = Vec::new();
     for &mac in macs {
-        match build_pre_ingestion_compute_endpoint(api, mac, None).await {
+        match build_pre_ingestion_compute_endpoint(api, mac, credentials).await {
             Ok(endpoint) => endpoints.push(endpoint),
             Err(reason) => statuses.push(rpc::FirmwareUpdateStatus {
                 result: Some(mac_result(
@@ -6005,8 +5853,9 @@ async fn pre_ingestion_switch_firmware_statuses(
     api: &Api,
     cm: &ComponentManager,
     macs: &[MacAddress],
+    credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
-    let (endpoints, errors) = build_pre_ingestion_switch_endpoints(api, macs, None).await?;
+    let (endpoints, errors) = build_pre_ingestion_switch_endpoints(api, macs, credentials).await?;
 
     let mut statuses: Vec<rpc::FirmwareUpdateStatus> = errors
         .into_iter()
@@ -6073,12 +5922,13 @@ async fn pre_ingestion_switch_firmware_statuses(
 async fn power_shelf_firmware_statuses(
     api: &Api,
     ids: &[PowerShelfId],
+    credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
     // The rack controller currently writes power-shelf Completed only as an
     // internal reprovisioning-unblock sentinel; the backend does not include
     // shelves in the rack firmware job. It is therefore not an API firmware result.
     let cm = require_component_manager(api)?;
-    let endpoints = resolve_power_shelf_endpoints(api, ids, None).await?;
+    let endpoints = resolve_power_shelf_endpoints(api, ids, credentials).await?;
 
     let mut statuses: Vec<_> = unresolved_firmware_statuses(&endpoints.unresolved).collect();
 
@@ -6109,6 +5959,7 @@ async fn power_shelf_firmware_statuses(
 async fn routed_machine_firmware_statuses(
     api: &Api,
     machine_ids: &[HostMachineId],
+    credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
     if machine_ids.is_empty() {
         return Err(Status::invalid_argument("machine_ids must not be empty"));
@@ -6118,9 +5969,26 @@ async fn routed_machine_firmware_statuses(
     // state-controller mode, IDs with a persisted direct-dispatch job poll the
     // live backend; the rest use the database-only status path.
     let Some(cm) = api.component_manager.as_ref() else {
+        if credentials.is_some() {
+            return Err(Status::failed_precondition(
+                "device credential status requires component manager",
+            ));
+        }
         return machine_firmware_statuses(api, machine_ids).await;
     };
     let machines_by_id = load_machines_by_id(api, machine_ids).await?;
+    if credentials.is_some() {
+        let (_, standalone) =
+            partition_loaded_compute_machines_by_rack_scale(&machines_by_id, machine_ids)?;
+        if !standalone.is_empty() {
+            return Err(Status::invalid_argument(
+                "standalone compute status does not support device credential overrides",
+            ));
+        }
+        return compute_tray_firmware_statuses(cm, api, &machines_by_id, machine_ids, credentials)
+            .await;
+    }
+
     let bmc_macs_with_direct_fw_updates = if cm.compute_tray_use_state_controller {
         let bmc_macs: Vec<MacAddress> = machine_ids
             .iter()
@@ -6141,7 +6009,7 @@ async fn routed_machine_firmware_statuses(
         &bmc_macs_with_direct_fw_updates,
     ) {
         FirmwareStatusRouting::DirectDispatch => {
-            compute_tray_firmware_statuses(cm, api, &machines_by_id, machine_ids).await
+            compute_tray_firmware_statuses(cm, api, &machines_by_id, machine_ids, credentials).await
         }
         FirmwareStatusRouting::Partitioned {
             persisted,
@@ -6153,7 +6021,14 @@ async fn routed_machine_firmware_statuses(
                 if persisted.is_empty() {
                     Ok(Vec::new())
                 } else {
-                    compute_tray_firmware_statuses(cm, api, &machines_by_id, &persisted).await
+                    compute_tray_firmware_statuses(
+                        cm,
+                        api,
+                        &machines_by_id,
+                        &persisted,
+                        credentials,
+                    )
+                    .await
                 }
             };
             let fallback_statuses = async {
@@ -6221,8 +6096,10 @@ async fn pre_ingestion_power_shelf_firmware_statuses(
     api: &Api,
     cm: &ComponentManager,
     macs: &[MacAddress],
+    credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
-    let (endpoints, errors) = build_pre_ingestion_power_shelf_endpoints(api, macs, None).await?;
+    let (endpoints, errors) =
+        build_pre_ingestion_power_shelf_endpoints(api, macs, credentials).await?;
 
     let mut statuses: Vec<rpc::FirmwareUpdateStatus> = errors
         .into_iter()
@@ -6279,16 +6156,42 @@ async fn get_component_firmware_status_inner(
     api: &Api,
     request: Request<rpc::GetComponentFirmwareStatusRequest>,
 ) -> Result<Response<rpc::GetComponentFirmwareStatusResponse>, Status> {
-    log_request_data(&request);
+    log_request_data_redacted("GetComponentFirmwareStatusRequest { redacted }");
     let req = request.into_inner();
 
     let target = req
         .target
         .ok_or_else(|| Status::invalid_argument("target is required"))?;
 
+    let credential_overrides = parse_component_credentials(req.credential_overrides.clone())?;
+    let credentials = credential_overrides.as_ref();
+    if credentials.is_some()
+        && matches!(
+            &target,
+            rpc::get_component_firmware_status_request::Target::RackIds(_)
+        )
+    {
+        return Err(Status::invalid_argument(
+            "rack firmware status does not support device credential overrides",
+        ));
+    }
+
+    if credentials.is_some()
+        && matches!(
+            &target,
+            rpc::get_component_firmware_status_request::Target::MachineIds(_)
+                | rpc::get_component_firmware_status_request::Target::ComputeBmcMacs(_)
+        )
+        && require_component_manager(api)?.compute_tray.backend() == ComputeTrayBackend::Core
+    {
+        return Err(Status::failed_precondition(
+            "device credential firmware status is not supported by the core compute tray backend",
+        ));
+    }
+
     let statuses = match target {
         rpc::get_component_firmware_status_request::Target::SwitchIds(list) => {
-            switch_firmware_statuses(api, &list.ids).await?
+            switch_firmware_statuses(api, &list.ids, credentials).await?
         }
         rpc::get_component_firmware_status_request::Target::SwitchBmcMacs(list) => {
             let cm = require_component_manager(api)?;
@@ -6308,13 +6211,20 @@ async fn get_component_firmware_status_inner(
             // endpoints, correlated by MAC.
             if !resolution.uningested.is_empty() {
                 statuses.extend(
-                    pre_ingestion_switch_firmware_statuses(api, cm, &resolution.uningested).await?,
+                    pre_ingestion_switch_firmware_statuses(
+                        api,
+                        cm,
+                        &resolution.uningested,
+                        credentials,
+                    )
+                    .await?,
                 );
             }
 
             // Ingested MACs: reuse the switch-id path, then echo the MAC.
             if !resolution.ingested.is_empty() {
-                let ingested = switch_firmware_statuses(api, &resolution.ingested_ids()).await?;
+                let ingested =
+                    switch_firmware_statuses(api, &resolution.ingested_ids(), credentials).await?;
 
                 statuses.extend(ingested.into_iter().map(|mut status| {
                     if let Some(result) = status.result.as_mut()
@@ -6330,7 +6240,7 @@ async fn get_component_firmware_status_inner(
             statuses
         }
         rpc::get_component_firmware_status_request::Target::PowerShelfIds(list) => {
-            power_shelf_firmware_statuses(api, &list.ids).await?
+            power_shelf_firmware_statuses(api, &list.ids, credentials).await?
         }
         rpc::get_component_firmware_status_request::Target::PowerShelfPmcMacs(list) => {
             let cm = require_component_manager(api)?;
@@ -6350,15 +6260,21 @@ async fn get_component_firmware_status_inner(
             // pre-ingestion endpoints, correlated by MAC.
             if !resolution.uningested.is_empty() {
                 statuses.extend(
-                    pre_ingestion_power_shelf_firmware_statuses(api, cm, &resolution.uningested)
-                        .await?,
+                    pre_ingestion_power_shelf_firmware_statuses(
+                        api,
+                        cm,
+                        &resolution.uningested,
+                        credentials,
+                    )
+                    .await?,
                 );
             }
 
             // Ingested MACs: reuse the power-shelf-id path, then echo the MAC.
             if !resolution.ingested.is_empty() {
                 let ingested =
-                    power_shelf_firmware_statuses(api, &resolution.ingested_ids()).await?;
+                    power_shelf_firmware_statuses(api, &resolution.ingested_ids(), credentials)
+                        .await?;
                 statuses.extend(ingested.into_iter().map(|mut status| {
                     if let Some(result) = status.result.as_mut()
                         && let Some(mac) =
@@ -6373,7 +6289,7 @@ async fn get_component_firmware_status_inner(
             statuses
         }
         rpc::get_component_firmware_status_request::Target::MachineIds(list) => {
-            routed_machine_firmware_statuses(api, &list.machine_ids).await?
+            routed_machine_firmware_statuses(api, &list.machine_ids, credentials).await?
         }
         rpc::get_component_firmware_status_request::Target::RackIds(list) => {
             rack_firmware_statuses(api, &list.rack_ids).await?
@@ -6419,13 +6335,20 @@ async fn get_component_firmware_status_inner(
                 if !rack_scale.is_empty() {
                     let cm = require_component_manager(api)?;
                     statuses.extend(
-                        pre_ingestion_compute_tray_firmware_statuses(api, cm, &rack_scale).await?,
+                        pre_ingestion_compute_tray_firmware_statuses(
+                            api,
+                            cm,
+                            &rack_scale,
+                            credentials,
+                        )
+                        .await?,
                     );
                 }
             }
 
             if !resolution.ingested.is_empty() {
                 let sub = rpc::GetComponentFirmwareStatusRequest {
+                    credential_overrides: req.credential_overrides.clone(),
                     target: Some(
                         rpc::get_component_firmware_status_request::Target::MachineIds(
                             ::rpc::common::HostMachineIdList {

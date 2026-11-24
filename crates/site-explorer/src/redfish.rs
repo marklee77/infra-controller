@@ -20,15 +20,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bmc_backend::BackendBmc;
+use bmc_backend::{BackendBmc, BmcConnector};
 use bmc_platform::{
-    BiosSettings, BootInterfaceSelector, LockdownDesiredState, LockdownScope, LockdownState,
-    NicMode, PlatformError, PowerState, ResetType,
+    AuthError, BiosSettings, BootInterfaceSelector, LockdownDesiredState, LockdownScope,
+    LockdownState, NicMode, PlatformError, PowerState, ResetType,
 };
 use bmc_runtime::DriverConnector;
+use carbide_credential_rotation::bmc_accounts;
+use carbide_hw_identification::host_serial::HOST_SERIAL_ASSEMBLY_CHASSIS_IDS;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::{
-    BmcCredentialOps, RedfishAuth, RedfishClientCreationError, RedfishClientPool,
+    BmcCredentialOps, RedfishAuth, RedfishClientCreationError, RedfishClientPool, probe_bmc_vendor,
 };
 use carbide_redfish::nv_redfish::{NvRedfishClientPool, RedfishBmc, ServiceRoot};
 use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, Credentials};
@@ -41,6 +43,7 @@ use model::site_explorer::{
     EndpointExplorationError, EndpointExplorationReport, InternalLockdownStatus, LockdownStatus,
     MachineSetupStatus,
 };
+use nv_redfish::account::ManagerAccountCreate;
 use nv_redfish::computer_system::ComputerSystem;
 use nv_redfish::manager::Manager;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
@@ -79,6 +82,13 @@ pub struct EstablishedBmc {
     pub(crate) credentials: Credentials,
 }
 
+/// Administrator calls bind their IPMI restart credential before Core rechecks the target.
+/// Other callers use the transport's ordinary credential lookup.
+pub(super) enum PowerDispatch {
+    Immediate,
+    AfterTargetCheck,
+}
+
 /// How site-explorer reaches a BMC for one operation.
 ///
 /// `Established` is ordinary traffic: with `[bmc_proxy]` enabled it routes
@@ -107,6 +117,12 @@ impl RedfishClient {
         }
     }
 
+    /// Connects with explicit credentials, which always bypass `nico-bmc-proxy`.
+    fn bmc_connector(&self) -> BmcConnector {
+        let direct: Arc<dyn RedfishClientPool> = self.redfish_client_pool.clone();
+        BmcConnector::new(direct, self.driver_connector.clone())
+    }
+
     /// Connects to an established endpoint through the configured
     /// `bmc_backend`, selecting drivers for the identity `report` recorded.
     /// The drivers backend fails without an explored report.
@@ -128,18 +144,34 @@ impl RedfishClient {
                 details: format!("BMC {bmc_ip_address} has no explored report to select drivers"),
             });
         };
+        Self::connect_drivers(connector, bmc_ip_address, bmc.bmc_mac_address, report, None)
+            .await
+            .map(BackendBmc::from)
+    }
+
+    async fn connect_drivers(
+        connector: &DriverConnector,
+        bmc_ip_address: SocketAddr,
+        mac: MacAddress,
+        report: &EndpointExplorationReport,
+        prepared_root: Option<Credentials>,
+    ) -> Result<bmc_runtime::ConnectedBmc<RedfishBmc>, EndpointExplorationError> {
         let bmc_access_info = BmcAccessInfo {
             host: bmc_ip_address.ip().to_string(),
             port: Some(bmc_ip_address.port()),
-            mac_address: bmc.bmc_mac_address,
+            mac_address: mac,
         };
-        connector
-            .connect(&bmc_access_info, report)
-            .await
-            .map(BackendBmc::from)
-            .map_err(|error| EndpointExplorationError::Other {
-                details: format!("Cannot connect to {bmc_ip_address} through its drivers: {error}"),
-            })
+        let connection = match prepared_root {
+            Some(root) => {
+                connector
+                    .connect_for_admin_power(&bmc_access_info, report, root)
+                    .await
+            }
+            None => connector.connect(&bmc_access_info, report).await,
+        };
+        connection.map_err(|error| EndpointExplorationError::Other {
+            details: format!("Cannot connect to {bmc_ip_address} through its drivers: {error}"),
+        })
     }
 
     /// Client for an established endpoint. With `[bmc_proxy]` enabled it
@@ -295,97 +327,125 @@ impl RedfishClient {
             .unwrap_or_default()
     }
 
-    pub(super) async fn validate_bmc_credentials(
+    /// Checks that the root `credentials` of an unexplored BMC authenticate,
+    /// failing with `Unauthorized` when the BMC rejects them.
+    pub(super) async fn validate_bmc_root_credentials(
         &self,
         bmc_ip_address: SocketAddr,
+        bmc_mac_address: MacAddress,
         credentials: Credentials,
     ) -> Result<(), EndpointExplorationError> {
-        let client = self
-            .create_direct_redfish_client(bmc_ip_address, credentials, Some(RedfishVendor::Unknown))
-            .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        client.get_systems().await.map_err(map_redfish_error)?;
-
-        Ok(())
+        let authenticated = bmc_accounts::probe_bmc_credentials(
+            &self.bmc_connector(),
+            &bmc_access(bmc_ip_address, bmc_mac_address),
+            None,
+            credentials,
+            false,
+        )
+        .await
+        .map_err(map_platform_error)?;
+        if authenticated {
+            Ok(())
+        } else {
+            Err(map_platform_error(PlatformError::Auth(
+                AuthError::InvalidCredentials,
+            )))
+        }
     }
 
     /// Resolve the precise `RedfishVendor` of a BMC using the supplied
-    /// credentials, delegating to the shared `RedfishClientPool` probe (an
-    /// anonymous service-root read with a credentialed chassis-manufacturer
-    /// fallback for BMCs that don't populate the service-root vendor).
+    /// credentials (only for the standalone `ProbeBmcVendor` admin RPC).
     pub(super) async fn probe_bmc_vendor(
         &self,
         bmc_ip_address: SocketAddr,
         credentials: Credentials,
     ) -> Result<RedfishVendor, EndpointExplorationError> {
-        self.redfish_client_pool
-            .probe_bmc_vendor(
-                &bmc_ip_address.ip().to_string(),
-                Some(bmc_ip_address.port()),
-                credentials,
-            )
-            .await
-            .map_err(map_redfish_client_creation_error)
+        probe_bmc_vendor(
+            self.redfish_client_pool.as_ref(),
+            &bmc_ip_address.ip().to_string(),
+            Some(bmc_ip_address.port()),
+            credentials,
+        )
+        .await
+        .map_err(map_redfish_client_creation_error)
     }
 
-    pub(super) async fn restore_bmc_root_ipmi_access(
-        &self,
-        bmc_ip_address: SocketAddr,
-        vendor: RedfishVendor,
-        credentials: Credentials,
-    ) -> Result<(), EndpointExplorationError> {
-        self.redfish_client_pool
-            .restore_bmc_root_ipmi_access(
-                &bmc_ip_address.ip().to_string(),
-                Some(bmc_ip_address.port()),
-                vendor,
-                credentials,
-            )
-            .await
-            .map_err(map_redfish_client_creation_error)
-    }
-
+    /// Changes the root password, then applies the default account policy as
+    /// the new password.
     pub(super) async fn set_bmc_root_password(
         &self,
         bmc_ip_address: SocketAddr,
-        vendor: RedfishVendor,
+        bmc_mac_address: MacAddress,
+        report: Option<&EndpointExplorationReport>,
         current_bmc_root_credentials: Credentials,
         new_password: String,
     ) -> Result<(), EndpointExplorationError> {
-        // The two-client rotation flow (uninitialized `Unknown` client for the
-        // `/AccountService` PATCH, then a vendor-specific client for the
-        // password policy) and the per-vendor dispatch now live on the shared
-        // `RedfishClientPool` primitive so credential rotation can reuse them.
-        // See its docs for why the rotation PATCH must not initialize the
-        // vendor client first.
-        self.redfish_client_pool
-            .set_bmc_root_password(
-                &bmc_ip_address.ip().to_string(),
-                Some(bmc_ip_address.port()),
-                vendor,
-                current_bmc_root_credentials,
-                new_password,
-            )
+        let Credentials::UsernamePassword { username, .. } = &current_bmc_root_credentials;
+        let new_credentials = Credentials::new(username.as_str(), new_password.as_str());
+        self.change_bmc_root_password(
+            bmc_ip_address,
+            bmc_mac_address,
+            report,
+            current_bmc_root_credentials,
+            &new_password,
+        )
+        .await?;
+        self.apply_bmc_root_policy(bmc_ip_address, bmc_mac_address, report, new_credentials)
             .await
-            .map_err(map_redfish_client_creation_error)
+    }
+
+    pub(super) async fn change_bmc_root_password(
+        &self,
+        bmc_ip_address: SocketAddr,
+        bmc_mac_address: MacAddress,
+        report: Option<&EndpointExplorationReport>,
+        current_bmc_root_credentials: Credentials,
+        new_password: &str,
+    ) -> Result<(), EndpointExplorationError> {
+        bmc_accounts::change_bmc_root_password(
+            &self.bmc_connector(),
+            &bmc_access(bmc_ip_address, bmc_mac_address),
+            report,
+            current_bmc_root_credentials,
+            new_password,
+        )
+        .await
+        .map_err(map_platform_error)
+    }
+
+    pub(super) async fn apply_bmc_root_policy(
+        &self,
+        bmc_ip_address: SocketAddr,
+        bmc_mac_address: MacAddress,
+        report: Option<&EndpointExplorationReport>,
+        credentials: Credentials,
+    ) -> Result<(), EndpointExplorationError> {
+        bmc_accounts::apply_bmc_root_policy(
+            &self.bmc_connector(),
+            &bmc_access(bmc_ip_address, bmc_mac_address),
+            report,
+            credentials,
+        )
+        .await
+        .map_err(map_platform_error)
     }
 
     pub(super) async fn set_bf4_dpu_service_password(
         &self,
         bmc_ip_address: SocketAddr,
+        bmc_mac_address: MacAddress,
         root_credentials: Credentials,
         new_password: String,
     ) -> Result<(), EndpointExplorationError> {
-        self.redfish_client_pool
-            .set_bf4_dpu_service_password(
-                &bmc_ip_address.ip().to_string(),
-                Some(bmc_ip_address.port()),
-                root_credentials,
-                new_password,
-            )
-            .await
-            .map_err(map_redfish_client_creation_error)
+        bmc_accounts::change_bmc_service_password(
+            &self.bmc_connector(),
+            &bmc_access(bmc_ip_address, bmc_mac_address),
+            None,
+            root_credentials,
+            &new_password,
+        )
+        .await
+        .map_err(map_platform_error)
     }
 
     /// Picks the nv-redfish pool and credentials for one report fetch.
@@ -510,31 +570,62 @@ impl RedfishClient {
         power.state().await.map_err(map_platform_error)
     }
 
-    pub(super) async fn power(
+    pub(super) async fn prepare_power(
         &self,
         bmc_ip_address: SocketAddr,
         bmc: EstablishedBmc,
         report: Option<&EndpointExplorationReport>,
         action: ResetType,
-    ) -> Result<(), EndpointExplorationError> {
+        dispatch: PowerDispatch,
+    ) -> Result<crate::PreparedPowerControl, EndpointExplorationError> {
         let report = identifying(report);
         if self.driver_connector.is_some() && report.is_none() {
             let system = self.host_system(bmc_ip_address, bmc).await?;
-            return system.reset(Some(action)).await.map(drop).map_err(|err| {
-                map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
-                    context: "system reset",
-                    err: Box::new(err),
-                })
+            return Ok(crate::PreparedPowerControl {
+                ipmi_port: None,
+                send: Box::pin(async move {
+                    system.reset(Some(action)).await.map(drop).map_err(|err| {
+                        map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
+                            context: "system reset",
+                            err: Box::new(err),
+                        })
+                    })
+                }),
             });
         }
-        let bmc = self
-            .connect_established(bmc_ip_address, bmc, report)
-            .await?;
-        let power = bmc
-            .power()
-            .map_err(|error| map_platform_error(error.into()))?;
-        power.set(action).await.map_err(map_platform_error)?;
-        Ok(())
+        let (bmc, ipmi_port) = match (&self.driver_connector, report, dispatch) {
+            (Some(connector), Some(report), PowerDispatch::AfterTargetCheck) => {
+                let client = Self::connect_drivers(
+                    connector,
+                    bmc_ip_address,
+                    bmc.bmc_mac_address,
+                    report,
+                    Some(bmc.credentials),
+                )
+                .await?;
+                let port = client
+                    .power()
+                    .map_err(|error| map_platform_error(error.into()))?
+                    .may_use_ipmi_restart(action)
+                    .then(|| bmc_runtime::ipmi_port(report));
+                (BackendBmc::from(client), port)
+            }
+            _ => (
+                self.connect_established(bmc_ip_address, bmc, report)
+                    .await?,
+                None,
+            ),
+        };
+        Ok(crate::PreparedPowerControl {
+            ipmi_port,
+            send: Box::pin(async move {
+                let power = bmc
+                    .power()
+                    .map_err(|error| map_platform_error(error.into()))?;
+                power.set(action).await.map_err(map_platform_error)?;
+                Ok(())
+            }),
+        })
     }
 
     pub(super) async fn chassis_reset(
@@ -838,39 +929,43 @@ impl RedfishClient {
     pub(super) async fn create_bmc_user(
         &self,
         bmc_ip_address: SocketAddr,
+        bmc_mac_address: MacAddress,
+        report: Option<&EndpointExplorationReport>,
         credentials: Credentials,
-        new_username: &str,
-        new_password: &str,
-        new_user_role_id: libredfish::RoleId,
+        request: ManagerAccountCreate,
     ) -> Result<(), EndpointExplorationError> {
-        let client = self
-            .create_authenticated_redfish_client(bmc_ip_address, credentials)
+        let access = bmc_access(bmc_ip_address, bmc_mac_address);
+        let bmc =
+            bmc_accounts::connect_accounts(&self.bmc_connector(), &access, report, credentials)
+                .await
+                .map_err(map_platform_error)?;
+        bmc.accounts()
+            .map_err(|error| map_platform_error(error.into()))?
+            .create(request)
             .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        client
-            .create_user(new_username, new_password, new_user_role_id)
-            .await
-            .map_err(map_redfish_error)?;
-        Ok(())
+            .map(drop)
+            .map_err(map_platform_error)
     }
 
     pub(super) async fn delete_bmc_user(
         &self,
         bmc_ip_address: SocketAddr,
+        bmc_mac_address: MacAddress,
+        report: Option<&EndpointExplorationReport>,
         credentials: Credentials,
         delete_user: &str,
     ) -> Result<(), EndpointExplorationError> {
-        let client = self
-            .create_authenticated_redfish_client(bmc_ip_address, credentials)
+        let access = bmc_access(bmc_ip_address, bmc_mac_address);
+        let bmc =
+            bmc_accounts::connect_accounts(&self.bmc_connector(), &access, report, credentials)
+                .await
+                .map_err(map_platform_error)?;
+        bmc.accounts()
+            .map_err(|error| map_platform_error(error.into()))?
+            .delete(delete_user)
             .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        client
-            .delete_user(delete_user)
-            .await
-            .map_err(map_redfish_error)?;
-        Ok(())
+            .map(drop)
+            .map_err(map_platform_error)
     }
 
     pub(super) async fn probe_vendor_name_from_chassis(
@@ -1005,6 +1100,14 @@ fn libredfish_manager_reset_type(
 
 /// Classifies a driver failure the way [`map_redfish_error`] classifies the
 /// libredfish one.
+fn bmc_access(bmc_ip_address: SocketAddr, bmc_mac_address: MacAddress) -> BmcAccessInfo {
+    BmcAccessInfo {
+        host: bmc_ip_address.ip().to_string(),
+        port: Some(bmc_ip_address.port()),
+        mac_address: bmc_mac_address,
+    }
+}
+
 pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationError {
     match &error {
         PlatformError::Unreachable => EndpointExplorationError::Unreachable {
@@ -1103,6 +1206,7 @@ fn nv_bmc_explore_config(
     bmc_explorer::Config {
         boot_interface_mac: boot_interface.map(BootInterfaceTarget::mac_address),
         error_classifier: &bmc_explorer::nv_redfish_error_class,
+        assembly_chassis_ids: HOST_SERIAL_ASSEMBLY_CHASSIS_IDS,
         // Chosen arbitrarily: we want to wait a bit between tries,
         // but not for too long relative to the total exploration
         // time.
@@ -1221,9 +1325,12 @@ mod tests {
     use axum::response::IntoResponse;
     use bmc_mock::test_support::{
         dell_poweredge_r750_router_with_event_limits, delta_powershelf_router,
-        nvidia_gh200_swapped_managers_router, serve_https,
+        host_router_with_auth, nvidia_gh200_swapped_managers_router, record_writes, serve_https,
     };
-    use bmc_mock::{CombinedServer, EventServiceConfig};
+    use bmc_mock::{
+        CombinedServer, DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, EventServiceConfig,
+        HardwareType,
+    };
     use bmc_runtime::DriverPools;
     use carbide_redfish::libredfish::test_support::RedfishSim;
     use carbide_redfish::nv_redfish::NvRedfishClientPool;
@@ -1242,8 +1349,8 @@ mod tests {
     use super::{
         BmcAccess, BmcCredentialType, BootInterfaceTarget, CredentialKey, DriverConnector,
         EndpointExplorationError, EndpointExplorationReport, EstablishedBmc,
-        InternalLockdownStatus, LockdownState, MachineSetupStatus, PowerState, ProxiedPools,
-        RedfishClient, ResetType, lockdown_report, nv_bmc_explore_config,
+        InternalLockdownStatus, LockdownState, MachineSetupStatus, PowerDispatch, PowerState,
+        ProxiedPools, RedfishClient, ResetType, lockdown_report, nv_bmc_explore_config,
         record_evaluated_boot_interface,
     };
 
@@ -1337,8 +1444,57 @@ mod tests {
             password: "factory_pass".to_string(),
         };
 
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let report = match vendor {
+            RedfishVendor::LiteOnPowerShelf => EndpointExplorationReport {
+                service_root: Some(model::site_explorer::ServiceRoot::default()),
+                chassis: vec![model::site_explorer::Chassis {
+                    manufacturer: Some("Lite-On Technology Corp.".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            RedfishVendor::DeltaPowerShelf => EndpointExplorationReport {
+                service_root: Some(model::site_explorer::ServiceRoot::default()),
+                chassis: vec![model::site_explorer::Chassis {
+                    manufacturer: Some("Delta Electronics".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            RedfishVendor::NvidiaGBx00 => EndpointExplorationReport {
+                service_root: Some(model::site_explorer::ServiceRoot {
+                    vendor: Some("NVIDIA".to_string()),
+                    product: Some("GB200 NVL".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            RedfishVendor::NvidiaDpu => EndpointExplorationReport {
+                service_root: Some(model::site_explorer::ServiceRoot {
+                    vendor: Some("Nvidia".to_string()),
+                    product: Some("BlueField-3 DPU".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            _ => EndpointExplorationReport {
+                service_root: Some(model::site_explorer::ServiceRoot {
+                    vendor: Some(vendor.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+
         redfish
-            .set_bmc_root_password(test_addr(), vendor, factory_creds, "site_pass".to_string())
+            .set_bmc_root_password(
+                test_addr(),
+                mac,
+                Some(&report),
+                factory_creds,
+                "site_pass".to_string(),
+            )
             .await?;
 
         Ok(sim
@@ -1506,18 +1662,31 @@ mod tests {
         use carbide_redfish::libredfish::test_support::RedfishAuthKind;
         let (client, ops_sim, general_sim, _) = proxied_client();
 
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let credentials = Credentials::new("root", "password");
         client
-            .validate_bmc_credentials(test_addr(), Credentials::new("root", "password"))
+            .validate_bmc_root_credentials(test_addr(), mac, credentials.clone())
             .await
             .expect("validation succeeds on the sim");
+        client
+            .apply_bmc_root_policy(test_addr(), mac, None, credentials)
+            .await
+            .expect("the policy applies on the sim");
 
         assert!(
             general_sim.create_client_calls().is_empty(),
             "credential validation must not route via the proxied pool"
         );
-        let calls = ops_sim.create_client_calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].auth, RedfishAuthKind::Direct);
+        let auths: Vec<_> = ops_sim
+            .create_client_calls()
+            .into_iter()
+            .map(|call| call.auth)
+            .collect();
+        assert!(auths.contains(&RedfishAuthKind::Direct), "{auths:?}");
+        assert!(
+            !auths.contains(&RedfishAuthKind::Key),
+            "explicit-credential setup must not use stored credentials: {auths:?}"
+        );
     }
 
     /// The nv-redfish selection: established + proxy -> proxied pool with no
@@ -1575,6 +1744,18 @@ mod tests {
     }
 
     fn drivers_bmc(router: Router) -> DriversBmc {
+        drivers_bmc_with_ipmi(
+            router,
+            carbide_ipmi::test_support(),
+            TestCredentialManager::new(Credentials::new("root", "password")),
+        )
+    }
+
+    fn drivers_bmc_with_ipmi(
+        router: Router,
+        ipmi: Arc<dyn carbide_ipmi::IPMITool>,
+        store: TestCredentialManager,
+    ) -> DriversBmc {
         let actions: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let recorded = actions.clone();
         // The mock answers actions with `{}`, which the production client
@@ -1612,10 +1793,10 @@ mod tests {
                 routed: nv_pool(),
                 direct: nv_pool(),
             },
-            Arc::new(TestCredentialManager::new(credentials.clone())),
+            Arc::new(store),
             "site-explorer-test",
             bmc_drivers::built_in_rules(),
-            carbide_ipmi::test_support(),
+            ipmi,
             carbide_instrument::Instrumentation::noop(),
         )
         .expect("the pools are in order");
@@ -1641,7 +1822,7 @@ mod tests {
             address,
             client,
             credentials,
-            ..
+            actions,
         } = drivers_bmc(dell_router());
         let failed =
             EndpointExplorationReport::new_with_error(EndpointExplorationError::Unreachable {
@@ -1659,11 +1840,55 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{scenario}: {error}"));
             assert_eq!(state, Some(PowerState::On), "{scenario}");
-            client
-                .power(address, bmc(), report, ResetType::ForceRestart)
+            let count = actions.lock().unwrap().len();
+            let dispatch = if report.is_some() {
+                PowerDispatch::Immediate
+            } else {
+                PowerDispatch::AfterTargetCheck
+            };
+            let prepared = client
+                .prepare_power(address, bmc(), report, ResetType::ForceRestart, dispatch)
                 .await
                 .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            assert!(prepared.ipmi_port.is_none());
+            assert_eq!(actions.lock().unwrap().len(), count);
+            prepared
+                .send
+                .await
+                .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            let actions = actions.lock().unwrap();
+            let [(path, body)] = &actions[count..] else {
+                panic!("expected one reset in {scenario}")
+            };
+            assert_eq!(
+                path,
+                "/redfish/v1/Systems/System.Embedded.1/Actions/ComputerSystem.Reset"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap()["ResetType"],
+                "ForceRestart"
+            );
         }
+
+        // Plain Redfish must discover a target before returning a prepared operation.
+        let shelf = drivers_bmc(delta_powershelf_router());
+        let error = shelf
+            .client
+            .prepare_power(
+                shelf.address,
+                established(mac, shelf.credentials.clone()),
+                None,
+                ResetType::ForceRestart,
+                PowerDispatch::AfterTargetCheck,
+            )
+            .await
+            .err()
+            .expect("a BMC with no system cannot prepare a reset");
+        assert!(
+            error.to_string().contains("lists no computer systems"),
+            "{error}"
+        );
+        assert!(shelf.actions.lock().unwrap().is_empty());
 
         // Drivers act on the system the report names, which plain Redfish
         // would never look for, so naming a missing one shows they ran.
@@ -1680,6 +1905,105 @@ mod tests {
             .await
             .expect_err("the drivers look for the system the report names");
         assert!(error.to_string().contains("Missing"), "{error}");
+        let before = actions.lock().unwrap().len();
+        let prepared = client
+            .prepare_power(
+                address,
+                bmc(),
+                Some(&identified),
+                ResetType::ForceRestart,
+                PowerDispatch::AfterTargetCheck,
+            )
+            .await
+            .unwrap();
+        assert!(prepared.ipmi_port.is_none());
+        assert_eq!(actions.lock().unwrap().len(), before);
+        assert!(
+            prepared
+                .send
+                .await
+                .expect_err("the missing system cannot receive a reset")
+                .to_string()
+                .contains("Missing")
+        );
+        assert_eq!(actions.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn prepared_drivers_ipmi_restart_uses_captured_credentials_and_port() {
+        #[derive(Default)]
+        struct Ipmi(Mutex<Vec<SocketAddr>>);
+        #[async_trait::async_trait]
+        impl carbide_ipmi::IPMITool for Ipmi {
+            async fn restart_with_credentials(
+                &self,
+                address: SocketAddr,
+                credentials: &Credentials,
+            ) -> eyre::Result<()> {
+                assert_eq!(
+                    credentials,
+                    &Credentials::new("captured-root", "captured-secret")
+                );
+                self.0.lock().unwrap().push(address);
+                Ok(())
+            }
+            async fn restart(&self, _: SocketAddr, _: bool, _: &CredentialKey) -> eyre::Result<()> {
+                panic!("prepared IPMI restart used the credential key")
+            }
+            async fn bmc_cold_reset(&self, _: SocketAddr, _: &CredentialKey) -> eyre::Result<()> {
+                panic!("unexpected BMC reset")
+            }
+        }
+        let ipmi = Arc::new(Ipmi::default());
+        // A second credential-store read for either transport would fail.
+        let bmc = drivers_bmc_with_ipmi(
+            dell_router(),
+            ipmi.clone(),
+            TestCredentialManager::default(),
+        );
+        let report = EndpointExplorationReport {
+            service_root: Some(ServiceRoot {
+                vendor: Some("Lenovo".into()),
+                ..Default::default()
+            }),
+            systems: vec![ExploredSystem {
+                id: "1".into(),
+                model: Some("ThinkSystem SR650 V4".into()),
+                ..Default::default()
+            }],
+            managers: vec![ExploredManager {
+                id: "1".into(),
+                ipmi_port: Some(6623),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let prepared = bmc
+            .client
+            .prepare_power(
+                bmc.address,
+                established(
+                    "02:00:00:00:00:0a".parse().unwrap(),
+                    Credentials::new("captured-root", "captured-secret"),
+                ),
+                Some(&report),
+                ResetType::GracefulRestart,
+                PowerDispatch::AfterTargetCheck,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.ipmi_port, Some(6623));
+        assert!(prepared.matches_ipmi_report(Some(&report)));
+        let mut changed = report;
+        changed.managers[0].ipmi_port = None;
+        assert!(!prepared.matches_ipmi_report(Some(&changed)));
+        assert!(ipmi.0.lock().unwrap().is_empty());
+        prepared.send.await.unwrap();
+        assert_eq!(
+            ipmi.0.lock().unwrap().as_slice(),
+            &[SocketAddr::new(bmc.address.ip(), 6623)]
+        );
+        assert!(bmc.actions.lock().unwrap().is_empty());
     }
 
     /// Under the drivers backend, a BMC reset whose type the drivers cannot
@@ -1794,6 +2118,46 @@ mod tests {
         assert_eq!(
             manager.raw().odata_id.to_string(),
             "/redfish/v1/Managers/BMC_0"
+        );
+    }
+
+    /// On the drivers backend, factory takeover of a BMC that refuses its
+    /// factory password outside AccountService changes the password, then
+    /// applies the default account policy, which the BMC only accepts with
+    /// the new password.
+    #[tokio::test]
+    async fn drivers_backend_factory_takeover_changes_the_password_then_applies_policy() {
+        let (router, _state) = host_router_with_auth(HardwareType::WiwynnGB200Nvl);
+        let (router, writes) = record_writes(router);
+        let bmc = drivers_bmc(router);
+        let mac: MacAddress = "02:00:00:00:00:0d".parse().unwrap();
+        bmc.client
+            .set_bmc_root_password(
+                bmc.address,
+                mac,
+                None,
+                Credentials::new(DUMMY_FACTORY_USERNAME, DUMMY_FACTORY_PASSWORD),
+                "site-pass".to_string(),
+            )
+            .await
+            .expect("factory takeover succeeds on drivers backend");
+
+        let accepted: Vec<_> = writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|write| write.status.is_success())
+            .map(|write| (write.method.clone(), write.path.clone()))
+            .collect();
+        assert_eq!(
+            accepted,
+            [
+                (
+                    Method::PATCH,
+                    format!("/redfish/v1/AccountService/Accounts/{DUMMY_FACTORY_USERNAME}"),
+                ),
+                (Method::PATCH, "/redfish/v1/AccountService".to_string()),
+            ]
         );
     }
 }
